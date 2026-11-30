@@ -305,11 +305,23 @@ export async function linkM2pesaToSale(mpesaTransactionId, saleId) {
  * Confirm a PIN belongs to an active supervisor/admin, without switching
  * the logged-in cashier's session. Used for in-flow approvals (e.g.
  * credit-limit overrides). Returns { staff: { id, name, role } }.
+ *
+ * Pass `context.action` (discount | points_redemption | reward_redemption |
+ * cross_brand_exchange) to also get back `approval_token`: a signed approval
+ * bound to that action/sale/customer/amount which rides on the queued record
+ * instead of the PIN (the server re-checks it at sync).
  */
-export async function verifyApprovalPin(pin) {
+export async function verifyApprovalPin(pin, context = {}) {
+  const body = { pin };
+  if (context.action) {
+    body.action = context.action;
+    if (context.saleLocalId) body.sale_local_id = context.saleLocalId;
+    if (context.customerId) body.customer_id = context.customerId;
+    if (context.amount !== undefined && context.amount !== null) body.amount = context.amount;
+  }
   return apiFetch("/auth/verify-approval", {
     method: "POST",
-    body: JSON.stringify({ pin }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -567,8 +579,12 @@ export async function createReward(reward) {
 export async function updateReward(rewardId, reward) {
   return apiFetch(`/rewards/${rewardId}`, { method: "PUT", body: JSON.stringify(reward) });
 }
-export async function redeemReward(rewardId, customerId) {
-  return apiFetch(`/rewards/${rewardId}/redeem`, { method: "POST", body: JSON.stringify({ customer_id: customerId }) });
+// approvalToken: from verifyApprovalPin(..., { action: "reward_redemption" })
+// for staff without standing redeem permission.
+export async function redeemReward(rewardId, customerId, approvalToken = null) {
+  const body = { customer_id: customerId };
+  if (approvalToken) body.approval_token = approvalToken;
+  return apiFetch(`/rewards/${rewardId}/redeem`, { method: "POST", body: JSON.stringify(body) });
 }
 export async function getPromoRules(includeInactive = false) {
   return apiFetch(`/promotions/rules${includeInactive ? "?include_inactive=true" : ""}`);

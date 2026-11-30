@@ -46,7 +46,7 @@ export default function Till({ staff, onNavigate, isOnline = true }) {
   // rights) always see their own login location; undefined here means
   // "use my own location" server-side.
   const canSwitchLocation =
-    staff?.role === "admin" || (staff?.role === "supervisor" && staff?.canSwitchLocation);
+    staff?.role === "admin" || !!staff?.canSwitchLocation || (staff?.locationIds || []).some((id) => String(id) !== String(staff?.locationId));
   const catalogLocationId = canSwitchLocation ? activeLocationId : undefined;
   // Selling *as* another shop (the sale itself gets that shop's location_id)
   // follows the same switch rights as browsing -- sync.routes.js accepts a

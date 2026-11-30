@@ -65,6 +65,7 @@ function StaffForm({ locations, editing, onSaved, onCancel }) {
   const [moduleAccess, setModuleAccess] = useState(
     defaults.module_access || [],
   );
+  const [locationAccess, setLocationAccess] = useState((defaults.location_access || []).map(Number));
   const [pin, setPin] = useState(defaults.pin || "");
   const [canRedeemPoints, setCanRedeemPoints] = useState(
     !!defaults.can_redeem_points,
@@ -128,6 +129,7 @@ function StaffForm({ locations, editing, onSaved, onCancel }) {
         location_id: locationId ? Number(locationId) : null,
         business_access: businessAccess,
         module_access: moduleAccess,
+        location_access: locationAccess,
         can_redeem_points: canRedeemPoints,
         can_switch_location: canSwitchLocation,
         receive_stock_alerts: receiveStockAlerts,
@@ -272,6 +274,19 @@ function StaffForm({ locations, editing, onSaved, onCancel }) {
       </div>
 
       <div>
+        <p className="text-textMuted text-xs mb-2">Location access</p>
+        <p className="text-textMuted text-xs mb-2">Home shop is always included. Extra grants apply at next sign-in; admins already access all shops.</p>
+        <div className="flex flex-wrap gap-2 mb-4">
+          {locations.filter((loc) => loc.is_active || locationAccess.includes(Number(loc.id))).map((loc) => (
+            <button key={loc.id} type="button" aria-pressed={locationAccess.includes(Number(loc.id))}
+              onClick={() => setLocationAccess((current) => current.includes(Number(loc.id))
+                ? current.filter((id) => id !== Number(loc.id)) : [...current, Number(loc.id)])}
+              className={`px-3 py-2 rounded-lg border text-xs font-semibold ${locationAccess.includes(Number(loc.id))
+                ? "border-primary bg-primary/10 text-primary" : "border-borderColor bg-surface1 text-textSecondary"}`}>
+              {loc.name}{!loc.is_active ? " (inactive)" : ""}
+            </button>
+          ))}
+        </div>
         <p className="text-textMuted text-xs mb-2">Business access</p>
         <div className="flex flex-wrap gap-2">
           {businessOptions.map((option) => (

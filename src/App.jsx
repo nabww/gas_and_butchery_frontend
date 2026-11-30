@@ -48,6 +48,7 @@ export default function App() {
   const [staff, setStaff] = useState(() => getStoredStaff());
   const [path, setPath] = useState(null);
   const [isOnline, setIsOnline] = useState(true);
+  const [heldSales, setHeldSales] = useState(0);
 
   // Re-evaluate the stored session when another tab signs out or when a 401
   // somewhere in the app calls logout(). This is what flips the app back to
@@ -78,6 +79,14 @@ export default function App() {
                 new CustomEvent("tezipos:sales-synced", { detail: result }),
               );
             }
+            // Sales the server held back (missing approval, failed split or
+            // totals validation) stay pending and retry forever — surface a
+            // banner so someone escalates instead of wondering why the sale
+            // never synced.
+            const held =
+              Object.keys(result?.approvalErrors || {}).length +
+              Object.keys(result?.saleErrors || {}).length;
+            setHeldSales(held);
             return retryPendingMpesaLinks({
               getSale: (localId) => getById("sales", localId),
               link: linkM2pesaToSale,
@@ -167,6 +176,13 @@ export default function App() {
             <p className="text-warning text-sm font-semibold inline-flex items-center justify-center gap-2">
               <IconWifiOff size={16} stroke={2} aria-hidden="true" />
               You're offline. Cash sales still work and will sync when the connection is back; M-Pesa and admin pages need internet.
+            </p>
+          </div>
+        )}
+        {heldSales > 0 && (
+          <div className="w-full p-3 bg-danger/15 border-b border-danger/30 text-center" role="alert">
+            <p className="text-danger text-sm font-semibold">
+              {heldSales} sale{heldSales === 1 ? "" : "s"} held by the server — it needs a supervisor review and will keep retrying. Check the Sync report.
             </p>
           </div>
         )}

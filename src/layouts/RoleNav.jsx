@@ -74,7 +74,7 @@ const nameInitials = (name) =>
 // Shop switcher — admins can always switch shops; a supervisor only sees
 // this if explicitly granted `can_switch_location` (per-staff override,
 // same pattern as can_redeem_points). Cashiers never see it.
-function LocationSwitcher({ locations, activeLocationId, onChange, fullWidth = false }) {
+function LocationSwitcher({ locations, activeLocationId, onChange, fullWidth = false, canViewAllLocations = false }) {
   const [open, setOpen] = useState(false);
   const wrapperRef = useRef(null);
 
@@ -136,7 +136,7 @@ function LocationSwitcher({ locations, activeLocationId, onChange, fullWidth = f
             zIndex: 2000,
           }}
         >
-          <button
+          {canViewAllLocations && <button
             type="button"
             onClick={() => {
               setOpen(false);
@@ -160,7 +160,7 @@ function LocationSwitcher({ locations, activeLocationId, onChange, fullWidth = f
               ? <IconMapPin size={14} stroke={1.75} aria-hidden="true" />
               : <IconBuildingStore size={14} stroke={1.75} aria-hidden="true" />}
             All locations
-          </button>
+          </button>}
           <div style={{ borderTop: '0.5px solid var(--border)', margin: '4px 0' }} />
           {locations.map((loc) => {
             const isActive = String(loc.id) === String(activeLocationId);
@@ -278,14 +278,13 @@ export default function RoleNav({ staff, currentPath, onNavigate, onSignOut }) {
   const allowedModules = effectiveModules(staff);
   const items = MODULE_CATALOG.filter((module) => allowedModules.includes(module.key));
   const showQuickSell = staff.role === 'admin' || staff.role === 'supervisor';
-  const showLocationSwitcher =
-    staff.role === 'admin' || (staff.role === 'supervisor' && staff.canSwitchLocation);
   const { theme, toggleTheme } = useTheme();
-  const { locations, activeLocationId, setActiveLocationId } = useActiveLocation();
+  const { locations, activeLocationId, setActiveLocationId, switchableLocations,
+    canSwitchLocation: showLocationSwitcher, canViewAllLocations } = useActiveLocation();
   // Inactive shops shouldn't be selectable to browse/sell as -- if the
   // currently active one just got deactivated, it still shows as the
   // current selection until the admin explicitly switches away from it.
-  const switchableLocations = locations.filter((loc) => loc.is_active);
+  // The context filters both inactive shops and shops outside the staff grants.
   const activeLocationName = locations.find((loc) => String(loc.id) === String(activeLocationId))?.name;
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -459,6 +458,7 @@ export default function RoleNav({ staff, currentPath, onNavigate, onSignOut }) {
         {collapsed && showLocationSwitcher && switchableLocations.length > 0 && (
           <div className="hidden sm:block absolute left-1/2 -translate-x-1/2">
             <LocationSwitcher
+              canViewAllLocations={canViewAllLocations}
               locations={switchableLocations}
               activeLocationId={activeLocationId}
               onChange={setActiveLocationId}
@@ -482,6 +482,7 @@ export default function RoleNav({ staff, currentPath, onNavigate, onSignOut }) {
 
           {showLocationSwitcher && switchableLocations.length > 0 && (
             <LocationSwitcher
+              canViewAllLocations={canViewAllLocations}
               locations={switchableLocations}
               activeLocationId={activeLocationId}
               onChange={setActiveLocationId}
@@ -784,6 +785,7 @@ export default function RoleNav({ staff, currentPath, onNavigate, onSignOut }) {
               {showLocationSwitcher && switchableLocations.length > 0 && (
                 <div style={{ marginTop: 12 }}>
                   <LocationSwitcher
+              canViewAllLocations={canViewAllLocations}
                     fullWidth
                     locations={switchableLocations}
                     activeLocationId={activeLocationId}

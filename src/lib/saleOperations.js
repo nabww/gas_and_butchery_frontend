@@ -5,6 +5,7 @@ import {
   setCurrentSaleCustomer,
   applyLocalDiscount,
   recordLocalPayment,
+  recordLocalSplitPayment,
 } from "./db/syncQueue";
 
 export async function addSaleItem(saleId, saleLocalId, item) {
@@ -26,9 +27,15 @@ export async function setSaleCustomer(saleId, saleLocalId, customer) {
   await setCurrentSaleCustomer(saleLocalId, customer?.id || null);
 }
 
-export async function applySaleDiscount(saleId, saleLocalId, amount) {
-  const sale = await applyLocalDiscount(saleLocalId, amount);
+// approval: { approvalToken, approvedByStaffId } when a cashier's discount
+// was approved via SupervisorPinModal.
+export async function applySaleDiscount(saleId, saleLocalId, amount, approval = {}) {
+  const sale = await applyLocalDiscount(saleLocalId, amount, approval);
   return sale;
+}
+
+export async function recordSplitSale(saleId, saleLocalId, mpesaAmount, cashAmount, isOnline) {
+  return recordLocalSplitPayment(saleLocalId, mpesaAmount, cashAmount, isOnline);
 }
 
 export async function recordCashSale(saleId, saleLocalId, amount) {

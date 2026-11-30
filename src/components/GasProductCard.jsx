@@ -1,9 +1,10 @@
-import { useState, memo } from "react";
+import { useState, useEffect, memo } from "react";
 import { useCart } from "../contexts/CartContext";
 import { addSaleItem, updateSaleItem } from "../lib/saleOperations";
 import { recordLocalCylinderExchange } from "../lib/db/syncQueue";
 import QuantityStepper from "./QuantityStepper";
 import InventoryBadge from "./InventoryBadge";
+import SupervisorPinModal from "./SupervisorPinModal";
 import { IconGasStation } from "@tabler/icons-react";
 
 const formatKes = (amount) =>
@@ -19,7 +20,21 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
   const [isAdding, setIsAdding] = useState(false);
   const [showExchange, setShowExchange] = useState(false);
   const [returnBrandId, setReturnBrandId] = useState("");
+  // Supervisors/admins approve their own cross-brand exchanges; cashiers get
+  // a supervisor PIN prompt (SupervisorPinModal) instead of being blocked.
   const canExemptCrossBrand = staffRole === "admin" || staffRole === "supervisor";
+  const [pinRequest, setPinRequest] = useState(null);
+  const [online, setOnline] = useState(() => navigator.onLine);
+
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine);
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
 
   const isRefill = transactionType === "refill";
   const unitPrice = isRefill ? product.refill_price : product.cylinder_value;
@@ -114,10 +129,20 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
 
     const isCrossBrand = returnedBrand.id !== issuedBrand.id;
     if (isCrossBrand && !canExemptCrossBrand) {
-      onToast("Cross-brand exchange requires admin/supervisor approval.");
+      // Cashiers can do cross-brand exchanges with a supervisor PIN; the
+      // approval is online-only, so it's collected before anything is queued.
+      if (!navigator.onLine) {
+        onToast("Cross-brand exchange needs a supervisor approval, which needs a connection.");
+        return;
+      }
+      setPinRequest({ returnedBrand, issuedBrand });
       return;
     }
+    await performExchange(returnedBrand, issuedBrand);
+  };
 
+  const performExchange = async (returnedBrand, issuedBrand, approval = {}) => {
+    const isCrossBrand = returnedBrand.id !== issuedBrand.id;
     let priceAdjustment = 0;
     if (isCrossBrand) {
       const issuedValue = parseFloat(issuedBrand.cylinder_value);
@@ -156,10 +181,12 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
       });
 
       await recordLocalCylinderExchange(saleLocalId, {
-        empty_brand_id: parseInt(returnBrandId),
+        empty_brand_id: returnedBrand.id,
         issued_brand_id: product.brand_id,
         quantity,
         price_adjustment: priceAdjustment,
+        approval_token: approval.approvalToken || null,
+        approved_by_staff_id: approval.approvedByStaffId || null,
       });
 
       if (priceAdjustment > 0) {
@@ -187,7 +214,11 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
         });
         onToast(`Cross-brand top-up: KES ${priceAdjustment.toFixed(2)} added to cart.`);
       } else if (isCrossBrand) {
-        onToast("Cross-brand exchange approved. No additional charge.");
+        onToast(
+          approval.approverName
+            ? `Cross-brand exchange approved by ${approval.approverName}. No additional charge.`
+            : "Cross-brand exchange approved. No additional charge.",
+        );
       } else {
         onToast("Refill with exchange recorded.");
       }
@@ -201,6 +232,9 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
       setIsAdding(false);
     }
   };
+
+  const crossBrandSelected = Boolean(returnBrandId) && parseInt(returnBrandId) !== product.brand_id;
+  const crossBrandBlockedOffline = crossBrandSelected && !canExemptCrossBrand && !online;
 
   const filledVariant = filled <= 0 ? "danger" : filled <= 3 ? "warning" : "success";
   const emptyVariant = empty <= 0 ? "danger" : "info";
@@ -282,16 +316,20 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
               </option>
             ))}
           </select>
-          {returnBrandId && parseInt(returnBrandId) !== product.brand_id && (
+          {crossBrandSelected && (
             <p className="text-warning text-xs">
-              Cross-brand exchange{canExemptCrossBrand ? " (approved by " + staffRole + ")" : " (needs admin/supervisor)"}
+              {canExemptCrossBrand
+                ? `Cross-brand exchange (approved by ${staffRole})`
+                : online
+                  ? "Cross-brand exchange -- a supervisor will be asked for their PIN"
+                  : "Offline -- cross-brand exchange needs a supervisor PIN, which needs a connection"}
             </p>
           )}
           <div className="flex gap-2">
             <button
               type="button"
               onClick={handleAddRefillWithExchange}
-              disabled={isAdding || !returnBrandId || (parseInt(returnBrandId) !== product.brand_id && !canExemptCrossBrand)}
+              disabled={isAdding || !returnBrandId || crossBrandBlockedOffline}
               className="flex-1 py-2 rounded-lg bg-primary text-onPrimary text-sm font-semibold hover:bg-primaryDark transition-colors disabled:opacity-50 active:scale-[0.98]">
               {isAdding ? "Adding..." : "Add Refill + Exchange"}
             </button>
@@ -311,6 +349,24 @@ function GasProductCard({ product, onToast, staffRole, allBrands }) {
           className="mt-2 w-full py-2 rounded-xl border border-borderColor bg-surface1 text-textSecondary text-xs font-semibold hover:bg-surface3 hover:text-textPrimary transition-colors active:scale-[0.98] disabled:opacity-50">
           Refill with Exchange
         </button>
+      )}
+
+      {pinRequest && (
+        <SupervisorPinModal
+          title="Approve cross-brand exchange"
+          description={`${quantity} × ${pinRequest.returnedBrand.brand} empty in, ${pinRequest.issuedBrand.brand} ${product.weight_kg}kg out.`}
+          context={{ action: "cross_brand_exchange", saleLocalId }}
+          onCancel={() => setPinRequest(null)}
+          onApprove={async ({ approver, approvalToken }) => {
+            const { returnedBrand, issuedBrand } = pinRequest;
+            setPinRequest(null);
+            await performExchange(returnedBrand, issuedBrand, {
+              approvalToken,
+              approvedByStaffId: approver?.id,
+              approverName: approver?.name,
+            });
+          }}
+        />
       )}
     </div>
   );

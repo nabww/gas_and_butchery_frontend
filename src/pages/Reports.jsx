@@ -432,7 +432,7 @@ export default function Reports() {
       date: new Date(s.created_at).toLocaleString("en-KE"),
       customer: s.customer_name || s.customer_phone || "Walk-in",
       staff: s.staff_name || "—",
-      method: s.payment_method,
+      method: s.payment_method === "split" ? "Cash+M-Pesa" : s.payment_method,
       subtotal: Number(s.subtotal || 0).toFixed(2),
       discount: Number(s.manual_discount_amount || 0).toFixed(2),
       redemption: Number(s.redemption_amount || 0).toFixed(2),

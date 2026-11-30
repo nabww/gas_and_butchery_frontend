@@ -1,5 +1,6 @@
 import { queueLocal, putRecord, getById, getByIndex, deleteRecord } from "./indexedDb";
 import { uploadSyncSnapshot, getSaleReceipt } from "../api";
+import { addPendingMpesaLink } from "../mpesaLinks";
 
 function generateId() {
   if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -48,10 +49,19 @@ export async function createLocalSale(staff, locationOverride) {
 // "pending" status was never uploaded and has nothing server-side to
 // reconcile.
 async function discardLocalSale(localSaleId) {
+  const sale = await getById("sales", localSaleId);
+  // A draft carrying a confirmed M-Pesa portion or an unresolved STK request
+  // is real money in flight — deleting it strands the payment with no sale
+  // to link to.
+  if (sale?.confirmed_mpesa || sale?.pending_mpesa_attempt) {
+    console.warn(`Refusing to discard sale ${localSaleId}: it has a confirmed or unresolved M-Pesa payment.`);
+    return false;
+  }
   const items = await getByIndex("sale_items", "sale_local_id", localSaleId);
   await Promise.all(items.map((item) => deleteRecord("sale_items", item.local_id)));
   await deleteRecord("sales", localSaleId);
   localStorage.removeItem("tezipos-current-sale-id");
+  return true;
 }
 
 export async function loadCurrentSale(staff, locationOverride) {
@@ -164,23 +174,58 @@ export async function removeLocalSaleItem(localItemId) {
   return sale;
 }
 
-export async function applyLocalDiscount(localSaleId, discountAmount) {
+// discount_amount = manual discount + points redeemed. They are tracked
+// separately because the server only accepts a manual discount from a
+// cashier with a supervisor approval, and works out the manual part as
+// discount_amount minus the redemptions (sync.service authorizeSaleAdjustments).
+// Applying a manual discount used to overwrite the whole discount, silently
+// wiping any points already redeemed on the sale.
+function redeemedKesOf(sale) {
+  return parseFloat(sale.redeemed_kes || 0);
+}
+
+function manualDiscountOf(sale) {
+  if (sale.manual_discount_amount !== undefined && sale.manual_discount_amount !== null) {
+    return parseFloat(sale.manual_discount_amount);
+  }
+  return Math.max(0, parseFloat(sale.discount_amount || 0) - redeemedKesOf(sale));
+}
+
+function recomputeDiscount(sale) {
+  const combined = parseFloat((manualDiscountOf(sale) + redeemedKesOf(sale)).toFixed(2));
+  sale.discount_amount = Math.min(combined, sale.subtotal);
+  sale.total = Math.max(0, sale.subtotal - sale.discount_amount);
+}
+
+/**
+ * Set the manual discount (replaces any previous manual discount; points
+ * redemptions are kept). approval = { approvalToken, approvedByStaffId }
+ * from SupervisorPinModal when a cashier needed one.
+ */
+export async function applyLocalDiscount(localSaleId, discountAmount, approval = {}) {
   const sale = await getById("sales", localSaleId);
   if (!sale) return null;
-  sale.discount_amount = Math.min(discountAmount, sale.subtotal);
-  sale.total = Math.max(0, sale.subtotal - sale.discount_amount);
+  sale.redeemed_kes = redeemedKesOf(sale);
+  sale.manual_discount_amount = parseFloat((Number(discountAmount) || 0).toFixed(2));
+  sale.discount_approval_token = sale.manual_discount_amount > 0 ? approval.approvalToken || null : null;
+  sale.discount_approved_by_staff_id = sale.manual_discount_amount > 0 ? approval.approvedByStaffId || null : null;
+  recomputeDiscount(sale);
   sale.sync_status = "pending";
   await putRecord("sales", sale);
   return sale;
 }
 
-export async function redeemLocalPoints(localSaleId, customerId, points, kesValue) {
+/**
+ * approval = { approvalToken, approvedByStaffId } -- required by the server
+ * for staff without standing redeem permission (online-only approval).
+ */
+export async function redeemLocalPoints(localSaleId, customerId, points, kesValue, approval = {}) {
   const sale = await getById("sales", localSaleId);
   if (!sale) return null;
 
-  const newDiscount = parseFloat(sale.discount_amount || 0) + kesValue;
-  sale.discount_amount = Math.min(newDiscount, sale.subtotal);
-  sale.total = Math.max(0, sale.subtotal - sale.discount_amount);
+  sale.manual_discount_amount = manualDiscountOf(sale);
+  sale.redeemed_kes = parseFloat((redeemedKesOf(sale) + kesValue).toFixed(2));
+  recomputeDiscount(sale);
   sale.sync_status = "pending";
   await putRecord("sales", sale);
 
@@ -193,6 +238,8 @@ export async function redeemLocalPoints(localSaleId, customerId, points, kesValu
     points,
     kes_value: kesValue,
     balance_after: null,
+    approval_token: approval.approvalToken || null,
+    approved_by_staff_id: approval.approvedByStaffId || null,
     sync_status: "pending",
     created_at: nowIso(),
   };
@@ -210,6 +257,10 @@ export async function recordLocalCylinderExchange(localSaleId, exchange) {
     issued_brand_id: exchange.issued_brand_id,
     quantity: exchange.quantity || 1,
     price_adjustment: exchange.price_adjustment || 0,
+    // Cross-brand by a cashier: supervisor approval obtained online before
+    // queueing; the server re-validates the token's approver at merge.
+    approval_token: exchange.approval_token || null,
+    approved_by_staff_id: exchange.approved_by_staff_id || null,
     sync_status: "pending",
     created_at: nowIso(),
   };
@@ -217,11 +268,66 @@ export async function recordLocalCylinderExchange(localSaleId, exchange) {
   return record;
 }
 
+// Persist the confirmed portion while cash is still owed. Drafts are never
+// uploaded, so a partially paid sale cannot accidentally complete in sync.
+export async function saveConfirmedMpesa(localSaleId, transaction) {
+  const sale = await getById("sales", localSaleId);
+  if (!sale || sale.status === "completed") return;
+  await putRecord("sales", { ...sale, confirmed_mpesa: transaction, pending_mpesa_attempt: null });
+  // Queue the link now, not at cash completion — if the draft is abandoned
+  // or the app dies before the remainder is collected, the retry queue
+  // still knows the transaction needs reconciling once a server id exists.
+  addPendingMpesaLink({ mpesaTransactionId: transaction.mpesa_transaction_id, saleLocalId });
+}
+
+// Records that an STK request was initiated (or cancelled while still
+// pending) for this draft. The customer may still enter their PIN after
+// we stop watching, so the next checkout must resolve this transaction
+// before starting a new one — otherwise the same sale can be charged twice.
+export async function saveMpesaAttempt(localSaleId, attempt) {
+  const sale = await getById("sales", localSaleId);
+  if (!sale || sale.status === "completed") return;
+  await putRecord("sales", { ...sale, pending_mpesa_attempt: attempt });
+}
+
+export async function clearMpesaAttempt(localSaleId) {
+  const sale = await getById("sales", localSaleId);
+  if (!sale) return;
+  const { pending_mpesa_attempt, ...rest } = sale;
+  await putRecord("sales", rest);
+}
+
+export async function recordLocalSplitPayment(localSaleId, mpesaAmount, cashAmount, isOnline = navigator.onLine) {
+  if (!isOnline) throw new Error("Split payment requires an internet connection");
+  const sale = await getById("sales", localSaleId);
+  if (!sale) throw new Error("No active sale");
+  if (sale.status === "completed") return { sale };
+  const mpesa = Number(mpesaAmount);
+  const cash = Number(cashAmount);
+  if (!Number.isFinite(mpesa) || !Number.isFinite(cash) || mpesa <= 0 || mpesa >= Number(sale.total) ||
+      Math.round((mpesa + cash) * 100) < Math.round(Number(sale.total) * 100)) {
+    throw new Error("Cash must cover the remaining balance");
+  }
+  for (const [method, amount] of [["mpesa", mpesa], ["cash", cash]]) {
+    await putRecord("payments", {
+      local_id: `${localSaleId}:${method}`, sale_local_id: localSaleId,
+      method, amount, status: "completed", sync_status: "pending", created_at: nowIso(),
+    });
+  }
+  // Mark complete last, only after both idempotent payment rows exist.
+  sale.payment_method = "split";
+  sale.status = "completed";
+  sale.sync_status = "pending";
+  await putRecord("sales", sale);
+  return { sale };
+}
+
 export async function recordLocalPayment(localSaleId, payment) {
   const sale = await getById("sales", localSaleId);
   if (!sale) return null;
+  if (sale.status === "completed") return { sale };
 
-  const localId = generateId();
+  const localId = `${localSaleId}:${payment.method}`;
   const paymentRecord = {
     local_id: localId,
     sale_local_id: localSaleId,
@@ -291,6 +397,8 @@ function buildSnapshotForGroup(locationId, salesInGroup) {
         customer_id: s.customer_id,
         subtotal: s.subtotal,
         discount_amount: s.discount_amount,
+        discount_approval_token: s.discount_approval_token || undefined,
+        discount_approved_by_staff_id: s.discount_approved_by_staff_id || undefined,
         total: s.total,
         payment_method: s.payment_method,
         status: s.status,
@@ -316,6 +424,8 @@ function buildSnapshotForGroup(locationId, salesInGroup) {
           issued_brand_id: e.issued_brand_id,
           quantity: e.quantity,
           price_adjustment: e.price_adjustment,
+          approval_token: e.approval_token || undefined,
+          approved_by_staff_id: e.approved_by_staff_id || undefined,
         })),
       ),
       payments: salesInGroup.flatMap((s) =>
@@ -336,6 +446,8 @@ function buildSnapshotForGroup(locationId, salesInGroup) {
           points: pl.points,
           kes_value: pl.kes_value,
           balance_after: pl.balance_after,
+          approval_token: pl.approval_token || undefined,
+          approved_by_staff_id: pl.approved_by_staff_id || undefined,
         })),
       ),
       rewardRedemptions: [],
@@ -470,6 +582,16 @@ async function doSyncPendingSales() {
     }
     if (result?.saleServerIds) {
       Object.assign(saleLocalIdToServerId, result.saleServerIds);
+    }
+    // Sales the server refused because a discount/redemption/cross-brand
+    // exchange lacked a valid supervisor approval stay pending here.
+    if (result?.approvalErrors && Object.keys(result.approvalErrors).length) {
+      combined.approvalErrors = { ...(combined.approvalErrors || {}), ...result.approvalErrors };
+      console.warn("Sales held back for missing supervisor approval", result.approvalErrors);
+    }
+    if (result?.saleErrors && Object.keys(result.saleErrors).length) {
+      combined.saleErrors = { ...(combined.saleErrors || {}), ...result.saleErrors };
+      console.warn("Sales rejected by the server", result.saleErrors);
     }
 
     for (const sale of salesInGroup) {

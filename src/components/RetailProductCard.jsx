@@ -54,6 +54,9 @@ function RetailProductCard({ product, onToast }) {
   const [amount, setAmount] = useState(
     isWeighted ? (initialQuantity * unitPrice).toFixed(2) : "",
   );
+  // Cashiers think in shillings ("KES 500 of beef"), not decimal kg — amount
+  // entry is the default for weighted items; kg stays as the fallback mode.
+  const [entryMode, setEntryMode] = useState("amount");
   const [isAdding, setIsAdding] = useState(false);
 
   const isTracked = Boolean(product.pool_key || product.track_stock);
@@ -65,16 +68,35 @@ function RetailProductCard({ product, onToast }) {
 
   const step = isWeighted ? 0.1 : 1;
   const min = isWeighted ? 0.1 : 1;
+  // Below 0.1 kg the sale isn't sellable — gate the Add button on it so an
+  // empty/NaN/tiny amount can't slip a zero line into the cart.
+  const isQuantityValid = Number.isFinite(quantity) && quantity >= min;
 
+  // Re-sync the displayed amount only when the unit price changes (e.g. a
+  // corporate override loads) — not on every keystroke, or typing "500"
+  // would be overwritten by the rounded kg back-conversion after each digit.
   useEffect(() => {
     if (isWeighted) {
       setAmount((quantity * unitPrice).toFixed(2));
     }
-  }, [quantity, unitPrice, isWeighted]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unitPrice, isWeighted]);
+
+  // kg-mode edits go through this so the hidden amount value stays in sync.
+  const handleKgChange = (qty) => {
+    setQuantity(qty);
+    if (isWeighted && Number.isFinite(qty)) {
+      setAmount((qty * unitPrice).toFixed(2));
+    }
+  };
 
   const handleAdd = async () => {
-    if (!Number.isFinite(quantity) || quantity <= 0) {
-      onToast("Enter a quantity greater than zero before adding an item.");
+    if (!isQuantityValid) {
+      onToast(
+        isWeighted
+          ? `Enter an amount of at least ${formatKes(min * unitPrice)} (min ${min} kg) before adding.`
+          : "Enter a quantity greater than zero before adding an item.",
+      );
       return;
     }
     if (!saleLocalId) {
@@ -93,7 +115,7 @@ function RetailProductCard({ product, onToast }) {
 
       if (matchingItem) {
         const newQuantity = parseFloat(
-          (matchingItem.quantity + quantity).toFixed(2),
+          (matchingItem.quantity + quantity).toFixed(5),
         );
         await updateSaleItem(
           matchingItem.local_id || matchingItem.id,
@@ -174,46 +196,97 @@ function RetailProductCard({ product, onToast }) {
         )}
       </div>
 
-      <div className="flex items-center justify-between mb-2 sm:mb-3 mt-auto">
-        <span className="text-textSecondary text-sm font-medium">Qty</span>
+      <div className="mt-auto mb-3 sm:mb-4">
         {isOutOfStock ? (
-          <span className="text-textMuted text-xs italic">—</span>
+          <div className="flex items-center justify-between">
+            <span className="text-textSecondary text-sm font-medium">Qty</span>
+            <span className="text-textMuted text-xs italic">—</span>
+          </div>
+        ) : isWeighted ? (
+          entryMode === "amount" ? (
+            <div>
+              <div className="flex items-center rounded-xl border border-borderColor bg-surface1 focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 transition-all overflow-hidden">
+                <span className="pl-3 pr-2 text-textMuted text-sm font-semibold select-none">KES</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  step={10}
+                  value={amount}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setAmount(value);
+                    const num = parseFloat(value);
+                    // Keep the 2dp kg convention; invalid/empty input zeroes the
+                    // quantity so the Add button gates instead of using a stale kg.
+                    // 5dp kg keeps the charged amount exact: 100/950 =
+                    // 0.10526 kg → KES 100.00, not 0.11 kg → KES 104.50.
+                    setQuantity(
+                      Number.isFinite(num) && num > 0
+                        ? parseFloat((num / unitPrice).toFixed(5))
+                        : 0,
+                    );
+                  }}
+                  placeholder="0.00"
+                  aria-label={`Amount in KES for ${product.name}`}
+                  className="flex-1 min-w-0 bg-transparent py-2.5 pr-3 text-right text-textPrimary text-lg font-bold placeholder:text-textMuted focus:outline-none appearance-none m-0"
+                />
+              </div>
+              <div className="flex items-center justify-between mt-1.5 gap-2">
+                <p className="text-textSecondary text-xs">
+                  ≈ {Number(quantity || 0).toFixed(3)} kg at KES {Number(unitPrice)}/kg
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setEntryMode("kg")}
+                  className="shrink-0 px-2.5 py-1 rounded-lg border border-borderColor bg-surface2 text-primary text-xs font-semibold hover:border-primary/50 hover:bg-primary/10 transition-colors">
+                  Enter kg instead
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div>
+              <div className="flex items-center justify-between">
+                <span className="text-textSecondary text-sm font-medium">Qty (kg)</span>
+                <QuantityStepper
+                  value={quantity}
+                  onChange={handleKgChange}
+                  min={min}
+                  step={step}
+                  size="md"
+                />
+              </div>
+              <div className="flex items-center justify-between mt-1.5 gap-2">
+                <p className="text-textSecondary text-xs">
+                  ≈ {formatKes(Number(quantity || 0) * unitPrice)}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setEntryMode("amount")}
+                  className="shrink-0 px-2.5 py-1 rounded-lg border border-borderColor bg-surface2 text-primary text-xs font-semibold hover:border-primary/50 hover:bg-primary/10 transition-colors">
+                  Enter amount instead
+                </button>
+              </div>
+            </div>
+          )
         ) : (
-          <QuantityStepper
-            value={quantity}
-            onChange={setQuantity}
-            min={min}
-            step={step}
-            size="md"
-          />
+          <div className="flex items-center justify-between">
+            <span className="text-textSecondary text-sm font-medium">Qty</span>
+            <QuantityStepper
+              value={quantity}
+              onChange={setQuantity}
+              min={min}
+              step={step}
+              size="md"
+            />
+          </div>
         )}
       </div>
-
-      {isWeighted && (
-        <div className="flex items-center justify-between mb-3 sm:mb-4 gap-3">
-          <span className="text-textSecondary text-sm font-medium">Amount</span>
-          <input
-            type="number"
-            min={0}
-            step={10}
-            value={amount}
-            onChange={(e) => {
-              const value = e.target.value;
-              setAmount(value);
-              const num = parseFloat(value);
-              if (Number.isFinite(num) && num > 0) {
-                setQuantity(parseFloat((num / unitPrice).toFixed(2)));
-              }
-            }}
-            className="w-28 px-2.5 py-1.5 rounded-lg bg-surface1 border border-borderColor text-textPrimary text-right text-sm focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
-          />
-        </div>
-      )}
 
       <button
         type="button"
         onClick={handleAdd}
-        disabled={isAdding || !saleId}
+        disabled={isAdding || !saleId || !isQuantityValid}
         className={`w-full rounded-xl font-semibold py-3 px-4 transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed ${
           isOutOfStock
             ? "bg-warning/15 text-warning border border-warning/40 hover:bg-warning/25"

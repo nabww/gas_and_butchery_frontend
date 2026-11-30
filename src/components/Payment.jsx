@@ -7,8 +7,8 @@ import {
   authorizeAccountSale,
   approvePromoPayout,
 } from "../lib/api";
-import { recordCashSale, recordMpesaSale } from "../lib/saleOperations";
-import { syncPendingSales, syncAuthorizedAccountSale, getPendingSaleSnapshot } from "../lib/db/syncQueue";
+import { recordCashSale, recordMpesaSale, recordSplitSale } from "../lib/saleOperations";
+import { syncPendingSales, syncAuthorizedAccountSale, getPendingSaleSnapshot, saveConfirmedMpesa, saveMpesaAttempt, clearMpesaAttempt } from "../lib/db/syncQueue";
 import { isOfflineSalesEnabled } from "../lib/settings";
 import { printReceipt } from "../lib/receipt";
 import { useCart } from "../contexts/CartContext";
@@ -41,6 +41,20 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
   const [paymentPhone, setPaymentPhone] = useState(customer?.phone || "");
   const [phoneManuallyEdited, setPhoneManuallyEdited] = useState(false);
   const [cashReceived, setCashReceived] = useState("");
+  // null = untouched (show the computed default); "" = user cleared the
+  // field — must stay empty instead of snapping back to the default.
+  const [partialAmount, setPartialAmount] = useState(null);
+  const [confirmedMpesa, setConfirmedMpesa] = useState(null);
+  const completionRef = useRef(false);
+  const cashDue = Math.max(0, Number(total) - Number(confirmedMpesa?.amount || 0));
+  // Cash-first split: typing a partial cash amount then choosing M-Pesa
+  // defaults the STK request to the remainder, not the full invoice.
+  const cashEntered = parseFloat(cashReceived);
+  const mpesaDefaultAmount =
+    Number.isFinite(cashEntered) && cashEntered > 0 && cashEntered < Number(total)
+      ? Math.round((Number(total) - cashEntered) * 100) / 100
+      : Number(total);
+  const mpesaAmount = partialAmount === null ? mpesaDefaultAmount : Number(partialAmount);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [receipt, setReceipt] = useState("");
@@ -97,8 +111,23 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
 
 
   useEffect(() => {
-    setPaymentLocked(!!mpesaTransaction);
-  }, [mpesaTransaction, setPaymentLocked]);
+    setPaymentLocked(!!mpesaTransaction || !!confirmedMpesa);
+  }, [mpesaTransaction, confirmedMpesa, setPaymentLocked]);
+
+  useEffect(() => {
+    let active = true;
+    setConfirmedMpesa(null);
+    setPartialAmount(null);
+    completionRef.current = false;
+    if (!saleLocalId) return () => { active = false; };
+    getPendingSaleSnapshot(saleLocalId).then((draft) => {
+      if (active && draft?.status !== "completed" && draft?.confirmed_mpesa) {
+        setConfirmedMpesa(draft.confirmed_mpesa);
+        setPaymentMethod("cash");
+      }
+    }).catch((err) => { if (active) setError(err.message || "Could not restore payment state"); });
+    return () => { active = false; };
+  }, [saleLocalId]);
 
   useEffect(() => () => setPaymentLocked(false), [setPaymentLocked]);
 
@@ -216,9 +245,16 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
 
       if (paymentMethod === "cash") {
         const amount = parseFloat(cashReceived);
-        if (isNaN(amount) || amount < total) {
-          setError(`Insufficient payment. Required: ${formatKes(total)}`);
+        if (isNaN(amount) || amount < cashDue) {
+          setError(`Insufficient payment. Required: ${formatKes(cashDue)}`);
           setLoading(false);
+          return;
+        }
+        if (confirmedMpesa) {
+          if (!isOnline) throw new Error("Reconnect to complete the split payment");
+          const status = await getM2pesaStatus(confirmedMpesa.mpesa_transaction_id);
+          if (status.pending || status.resultCode !== "0") throw new Error("M-Pesa payment is not confirmed");
+          await finalizeMpesaSale(confirmedMpesa.mpesa_transaction_id, status.amount ?? confirmedMpesa.amount, amount);
           return;
         }
         // Always record locally first; helper also tries server when online.
@@ -238,7 +274,33 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
         if (!draft?.location_id || String(draft.location_id) !== String(activeLocationId)) {
           throw new Error("The sale's shop does not match the selected shop. Reopen the till before sending payment.");
         }
-        const transaction = await initiateM2pesa(paymentPhone, total, draft.location_id);
+        const requested = partialAmount === null ? mpesaDefaultAmount : Number(partialAmount);
+        if (!Number.isFinite(requested) || requested <= 0 || requested > Number(total)) {
+          throw new Error("M-Pesa amount must be greater than zero and no more than the total");
+        }
+        // A cancelled STK may still confirm on the customer's phone. Resolve
+        // any earlier unresolved request for this draft before starting a new
+        // one, or the same sale could be charged twice.
+        const priorAttempt = draft.pending_mpesa_attempt;
+        if (priorAttempt?.mpesa_transaction_id) {
+          const prior = await getM2pesaStatus(priorAttempt.mpesa_transaction_id);
+          if (prior.pending) {
+            setMpesaTransaction({ mpesa_transaction_id: priorAttempt.mpesa_transaction_id, amount: priorAttempt.amount });
+            setMpesaStatus("pending");
+            setLoading(false);
+            startMpesaPolling(priorAttempt.mpesa_transaction_id);
+            return;
+          }
+          if (prior.resultCode === "0") {
+            await clearMpesaAttempt(saleLocalId);
+            setMpesaTransaction({ mpesa_transaction_id: priorAttempt.mpesa_transaction_id, amount: priorAttempt.amount });
+            await finalizeMpesaSale(priorAttempt.mpesa_transaction_id, prior.amount ?? priorAttempt.amount);
+            return;
+          }
+          await clearMpesaAttempt(saleLocalId);
+        }
+        const transaction = await initiateM2pesa(paymentPhone, requested, draft.location_id);
+        await saveMpesaAttempt(saleLocalId, { mpesa_transaction_id: transaction.mpesa_transaction_id, amount: requested });
         setMpesaTransaction(transaction);
         setMpesaStatus("pending");
         setLoading(false);
@@ -355,8 +417,9 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
         }
         stopMpesaPolling();
         if (status.resultCode === "0") {
-          await finalizeMpesaSale(mpesaTransactionId);
+          await finalizeMpesaSale(mpesaTransactionId, status.amount);
         } else {
+          await clearMpesaAttempt(saleLocalId).catch(() => {});
           setMpesaTransaction(null);
           setMpesaStatus(null);
           setError(status.resultDesc || "Payment was not completed.");
@@ -369,7 +432,9 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
     }, MPESA_POLL_INTERVAL_MS);
   };
 
-  const finalizeMpesaSale = async (mpesaTransactionId) => {
+  const finalizeMpesaSale = async (mpesaTransactionId, collectedAmount, cashAmount) => {
+    if (completionRef.current) return;
+    completionRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -377,8 +442,12 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
       // — marks the sale completed (like cash), so the normal offline-sync
       // path picks it up and runs stock/loyalty/promo side effects exactly
       // once.
-      const chargedAmount = Number(mpesaTransaction?.amount);
-      if (Number.isFinite(chargedAmount) && Math.abs(chargedAmount - Number(total)) >= 0.005) {
+      const chargedAmount = Number(collectedAmount ?? mpesaTransaction?.amount);
+      if (!Number.isFinite(chargedAmount) || chargedAmount <= 0 || chargedAmount > Number(total) + 0.004) {
+        // Money is confirmed collected but can't be matched to this sale —
+        // queue the link so the retry/reconciliation path knows about it.
+        addPendingMpesaLink({ mpesaTransactionId, saleLocalId });
+        await clearMpesaAttempt(saleLocalId).catch(() => {});
         setError(
           `The customer paid ${formatKes(chargedAmount)} but the sale total is now ${formatKes(total)}. ` +
             "Do not resend. Ask a supervisor to reconcile this payment.",
@@ -386,7 +455,22 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
         return;
       }
 
-      await recordMpesaSale(saleId, saleLocalId, total);
+      if (chargedAmount < Number(total) - 0.004) {
+        const confirmed = { mpesa_transaction_id: mpesaTransactionId, amount: chargedAmount };
+        await saveConfirmedMpesa(saleLocalId, confirmed);
+        setConfirmedMpesa(confirmed);
+        setPaymentMethod("cash");
+        setMpesaTransaction(null);
+        setMpesaStatus(null);
+        if (cashAmount === undefined) return;
+        if (!isOnline || Number(cashAmount) < Number(total) - chargedAmount) {
+          throw new Error("Cash must cover the remaining balance while online");
+        }
+        await recordSplitSale(saleId, saleLocalId, chargedAmount, cashAmount, isOnline);
+      } else {
+        await recordMpesaSale(saleId, saleLocalId, chargedAmount);
+      }
+      await clearMpesaAttempt(saleLocalId).catch(() => {});
       addPendingMpesaLink({ mpesaTransactionId, saleLocalId });
 
       const syncResult = await syncPendingSales().catch(() => null);
@@ -450,6 +534,7 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
     } catch (err) {
       setError(err.message || "Failed to finalize M-Pesa payment");
     } finally {
+      completionRef.current = false;
       setLoading(false);
     }
   };
@@ -465,8 +550,9 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
         return;
       }
       if (status.resultCode === "0") {
-        await finalizeMpesaSale(mpesaTransaction.mpesa_transaction_id);
+        await finalizeMpesaSale(mpesaTransaction.mpesa_transaction_id, status.amount);
       } else {
+        await clearMpesaAttempt(saleLocalId).catch(() => {});
         setMpesaTransaction(null);
         setMpesaStatus(null);
         setError(status.resultDesc || "Payment was not completed.");
@@ -478,11 +564,21 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
     }
   };
 
-  const handleCancelMpesa = () => {
+  const handleCancelMpesa = async () => {
     stopMpesaPolling();
+    // The request may still be sitting on the customer's phone — keep it on
+    // the draft so the next checkout resolves it instead of pushing again.
+    if (mpesaTransaction?.mpesa_transaction_id) {
+      await saveMpesaAttempt(saleLocalId, {
+        mpesa_transaction_id: mpesaTransaction.mpesa_transaction_id,
+        amount: mpesaTransaction.amount,
+      }).catch(() => {});
+      setError("The request may still arrive on the customer's phone. Starting a new payment checks its status first.");
+    } else {
+      setError("");
+    }
     setMpesaTransaction(null);
     setMpesaStatus(null);
-    setError("");
   };
 
   const handleApproveCreditOverride = async () => {
@@ -569,7 +665,7 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
       (paymentMethod === "cash" &&
         cashReceived &&
         !isNaN(parseFloat(cashReceived)) &&
-        parseFloat(cashReceived) >= total));
+        parseFloat(cashReceived) >= cashDue && (!confirmedMpesa || isOnline)));
 
   return (
     <div className="flex flex-col">
@@ -595,7 +691,7 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
                 Awaiting customer PIN entry on {paymentPhone}...
               </p>
               <p className="text-textMuted text-xs">
-                STK push sent for {formatKes(total)}. This will update automatically.
+                STK push sent for {formatKes(mpesaTransaction?.amount || total)}. This will update automatically.
               </p>
             </>
           ) : (
@@ -718,11 +814,11 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
                   type="radio"
                   value="cash"
                   checked={paymentMethod === "cash"}
-                  onChange={(e) => setPaymentMethod(e.target.value)}
+                  onChange={(e) => { if (!confirmedMpesa) setPaymentMethod(e.target.value); }}
                   className="sr-only"
                 />
                 <IconCash size={20} stroke={1.75} aria-hidden="true" />
-                <span className="font-semibold text-sm">Cash</span>
+                <span className="font-semibold text-sm">{confirmedMpesa ? "Cash (split)" : "Cash"}</span>
               </label>
 
               <label
@@ -737,12 +833,12 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
                   type="radio"
                   value="mpesa"
                   checked={paymentMethod === "mpesa"}
-                  onChange={(e) => setPaymentMethod(e.target.value)}
-                  disabled={!isOnline}
+                  onChange={(e) => { if (!confirmedMpesa) setPaymentMethod(e.target.value); }}
+                  disabled={!isOnline || !!confirmedMpesa}
                   className="sr-only"
                 />
                 <IconDeviceMobile size={20} stroke={1.75} aria-hidden="true" />
-                <span className="font-semibold text-sm">M-Pesa</span>
+                <span className="font-semibold text-sm">{confirmedMpesa || (mpesaAmount > 0 && mpesaAmount < total) ? "M-Pesa (split)" : "M-Pesa"}</span>
               </label>
 
               {customer?.corporate_account_id && (
@@ -758,8 +854,8 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
                     type="radio"
                     value="account"
                     checked={paymentMethod === "account"}
-                    onChange={(e) => setPaymentMethod(e.target.value)}
-                    disabled={!isOnline}
+                    onChange={(e) => { if (!confirmedMpesa) setPaymentMethod(e.target.value); }}
+                    disabled={!isOnline || !!confirmedMpesa}
                     className="sr-only"
                   />
                   <IconFileInvoice size={20} stroke={1.75} aria-hidden="true" />
@@ -772,6 +868,12 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
             )}
           </div>
 
+          {confirmedMpesa && (
+            <p className="p-3 rounded-xl bg-success/10 text-success text-sm">
+              Split payment: M-Pesa received {formatKes(confirmedMpesa.amount)}.
+              Cash remainder: {formatKes(cashDue)}. Do not send another STK push.
+            </p>
+          )}
           {paymentMethod === "cash" && (
             <div className="p-4 rounded-2xl bg-surface1 border border-borderColor space-y-2">
               <label className="text-textSecondary text-xs font-semibold uppercase tracking-wide">
@@ -779,7 +881,7 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
               </label>
               <input
                 type="number"
-                min={total}
+                min={cashDue}
                 step="any"
                 value={cashReceived}
                 onChange={(e) => setCashReceived(e.target.value)}
@@ -788,9 +890,9 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
               />
               {cashReceived &&
                 !isNaN(parseFloat(cashReceived)) &&
-                parseFloat(cashReceived) >= total && (
+                parseFloat(cashReceived) >= cashDue && (
                   <div className="text-success text-sm font-semibold">
-                    Change: {formatKes(parseFloat(cashReceived) - total)}
+                    Change: {formatKes(parseFloat(cashReceived) - cashDue)}
                   </div>
                 )}
             </div>
@@ -812,6 +914,18 @@ export default function PaymentUI({ onSaleCompleted, onNewMpesaCustomer, isOnlin
                 className="w-full px-3 py-2.5 rounded-xl bg-surface2 border border-borderColor text-textPrimary placeholder:text-textMuted focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all text-sm"
               />
               <p className="text-textMuted text-xs">STK push will be sent to this number.</p>
+              <label className="block text-textSecondary text-xs font-semibold">Amount to collect (KES)</label>
+              <input
+                type="number" min="1" max={total} step="0.01"
+                value={partialAmount === null ? mpesaDefaultAmount : partialAmount}
+                onChange={(e) => setPartialAmount(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl bg-surface2 border border-borderColor text-textPrimary"
+              />
+              <p className="text-textMuted text-xs">
+                {mpesaAmount > 0 && mpesaAmount < total
+                  ? `Split: collect ${formatKes(total - mpesaAmount)} cash after M-Pesa confirms.`
+                  : "Leave the full total for M-Pesa only."}
+              </p>
             </div>
           )}
 
